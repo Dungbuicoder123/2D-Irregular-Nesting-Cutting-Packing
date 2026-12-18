@@ -312,18 +312,20 @@ class NFPEngine:
         for pt in self.prob.pieces:
             if pt.is_circle:
                 r = pt.radius
-                m = 24 if (2.0 * r / math.cos(math.pi / 24.0)) <= min_dim else 64
-                r_out = r / math.cos(math.pi / m)
-                if 2.0 * r_out > min_dim:
+                if 2.0 * r > min_dim + 1e-9:
                     self.pools.append([])
                     continue
+                m = 24 if r <= 80.0 else 64
+                r_out = r / math.cos(math.pi / m)
                 th = np.linspace(0.0, 2.0 * math.pi, m, endpoint=False)
-                loc = np.stack([r_out + r_out * np.cos(th), r_out + r_out * np.sin(th)], axis=1)
+                loc = np.stack([r + r * np.cos(th), r + r * np.sin(th)], axis=1)
+                loc_out = np.stack([r + r_out * np.cos(th), r + r_out * np.sin(th)], axis=1)
                 ep = Polygon(loc)
-                inf_a = ep.buffer(SAFE_GAP / math.cos(math.pi / m) + 1e-6, join_style="round", quad_segs=2)
+                ep_out = Polygon(loc_out)
+                inf_a = ep_out.buffer(SAFE_GAP / math.cos(math.pi / m) + 1e-6, join_style="round", quad_segs=2)
                 ca = [ensure_ccw(np.array(inf_a.convex_hull.exterior.coords[:-1], dtype=float))]
-                cb = [ensure_ccw(-loc)]
-                tm = Tmpl(pt.idx, 0.0, True, r, loc, np.array([r_out, r_out]), ep, ca, cb)
+                cb = [ensure_ccw(-loc_out)]
+                tm = Tmpl(pt.idx, 0.0, True, r, loc, np.array([r, r]), ep, ca, cb)
                 self.tmpls[(pt.idx, 0.0)] = tm
                 self.pools.append([0.0])
                 self.max_piece_w = max(self.max_piece_w, tm.w)
