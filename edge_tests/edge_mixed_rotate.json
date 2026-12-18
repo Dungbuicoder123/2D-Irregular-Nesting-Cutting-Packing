@@ -1,0 +1,1 @@
+{"L": 6000, "W": 1500, "pieces": [{"id": "diag", "quantity": 4, "vertices": [[0, 0], [500, 300], [520, 330], [20, 40]]}, {"id": "tri", "quantity": 6, "vertices": [[0, 0], [160, 0], [80, 140]]}, {"id": "circ", "quantity": 5, "radius": 40}]}
