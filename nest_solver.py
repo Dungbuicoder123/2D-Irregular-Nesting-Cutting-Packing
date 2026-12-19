@@ -1,10 +1,12 @@
 ﻿#!/usr/bin/env python3
 """
-nest_solver.py - Kiến trúc Kép Exact Vector NFP cho 2D Irregular Nesting:
-  * Động cơ 1 (run_block_tiling): Ghép khối k=1..4 bộ + Tiling lồng nhau (tịnh tiến, so le dy, xoay 180 độ)
-    + SA tối ưu bước ghép + Residual Exact NFP-BLF lấp khoảng trống dư.
-  * Động cơ 2 (run_global_direct): Strip-Slice NFP-BLF toàn cục + tìm kiếm nhị phân n + SA thứ tự/góc xoay.
-  * Điều phối song song (solve_parallel): đa tiến trình bất đồng bộ, anytime, tự dừng sớm nếu đạt max_n.
+nest_solver.py - Kiến trúc Kép Exact Vector NFP (v2) cho 2D Irregular Nesting:
+  * Động cơ 1 (run_block_tiling): Ghép khối k=1..4 bộ + Tiling lồng nhau (direct, stagger, alt180)
+    + SA tối ưu bước ghép có Early Stopping (ngưỡng K vòng stall + kiểm tra ngân sách 1.2x avg_pack)
+    + Hậu xử lý IOOP 1 lần duy nhất (chỉ nhận nếu thực sự cải thiện pitch/n) + Residual Exact NFP-BLF.
+  * Động cơ 2 (run_global_direct): Strip-Slice NFP-BLF toàn cục + tìm kiếm nhị phân n + SA có
+    Early Stopping thực tế + đồng bộ shared_best_n giữa các tiến trình con.
+  * Điều phối song song (solve_parallel): đa tiến trình bất đồng bộ, anytime, kiểm soát wall-clock chặt <= 105 s.
 """
 import math
 import multiprocessing as mp
@@ -20,16 +22,17 @@ from shapely.geometry import Point, Polygon
 from nest_common import Problem, build_output, check_solution, load_problem, rotate_pts
 from nest_nfp import (
     COMPACT_GAP,
-    ioop_refine,
+    EXACT_PART_CAP,
     SAFE_GAP,
     NFPEngine,
     compact_layout,
+    ioop_refine,
     local_angle_refine,
     safe_union_all,
 )
 
-TIME_LIMIT_DEFAULT = 100.0    # tổng wall-clock mục tiêu <= 105 s (kể cả spawn + ghi file)
-WORKER_MARGIN = 1.5           # worker tự dừng sớm hơn hạn chót này; điều phối viên chờ tối đa time_limit + 0.8
+TIME_LIMIT_DEFAULT = 105.0    # tổng wall-clock mục tiêu <= 105 s (an toàn dưới ngưỡng 120 s)
+WORKER_MARGIN = 1.5           # worker tự dừng sớm hơn hạn chót để điều phối viên kịp thu kết quả
 TILING_GAP = SAFE_GAP + 0.005
 
 
@@ -148,7 +151,7 @@ def compute_interlock_tiling(prob: Problem, k: int, recs: List[Dict[str, Any]]) 
     bw = bounds[2]
     bh = bounds[3] - bounds[1]
     if bw > L:
-        return {"copies": 0, "n": 0, "pitch": 1e18, "tiled_recs": []}
+        return {"copies": 0, "shrink_needed": 1.0, "n": 0, "pitch": 1e18, "tiled_recs": [], "block_recs": recs}
 
     u_inf = u.buffer(TILING_GAP, join_style="mitre", mitre_limit=2.0)
     shapely.prepare(u_inf)
@@ -254,6 +257,7 @@ def compute_interlock_tiling(prob: Problem, k: int, recs: List[Dict[str, Any]]) 
         "mode": best_mode,
         "k": k,
         "tiled_recs": tiled,
+        "block_recs": recs,
     }
 
 
@@ -283,7 +287,7 @@ def _emit_if_valid(
 def _pocket_can_host(prob: Problem, recs: Sequence[Dict[str, Any]]) -> bool:
     """
     Lọc khe trống vô ích: diện tích vải còn trống (sau khi đệm g/2 quanh mọi mảnh) phải >= diện tích 1 bộ,
-    và phải tồn tại vùng trống liên thông >= diện tích mảnh nhỏ nhất. Nếu không, bỏ qua mọi lần gọi NFP/STRtree.
+    và phải tồn tại vùng trống liên thông >= diện tích mảnh nhỏ nhất.
     """
     try:
         geoms, _ = _recs_geoms_and_bounds(prob, recs)
@@ -306,7 +310,7 @@ def _residual_pack(
     best: Dict[str, Any],
     on_improve: Optional[Callable[[int, Dict[str, Any]], None]],
     deadline: float,
-) -> None:
+) -> int:
     """Nhét thêm từng bộ hoàn chỉnh vào khoảng trống còn lại trên tấm vải sau khi tiling."""
     cur_recs = list(base_recs)
     cur_n = base_n
@@ -339,9 +343,10 @@ def _residual_pack(
             best["out"] = out
             if on_improve is not None:
                 on_improve(cur_n, out)
+    return cur_n
 
 
-# ------------------------------------------------------------------ Động cơ 1: Block Tiling + SA + Residual
+# ------------------------------------------------------------------ Động cơ 1: Block Tiling + SA + Hậu xử lý IOOP + Residual
 def run_block_tiling(
     prob: Problem,
     angle_mode: str = "cardinal",
@@ -350,16 +355,28 @@ def run_block_tiling(
     on_improve: Optional[Callable[[int, Dict[str, Any]], None]] = None,
     t_start: Optional[float] = None,
     engine: Optional[NFPEngine] = None,
+    shared_best_n: Optional[Any] = None,
+    use_ioop: bool = True,
 ) -> Dict[str, Any]:
     t0 = time.time() if t_start is None else t_start
     deadline = t0 + time_limit
     rng = random.Random(seed)
-    max_parts = 12 if len(prob.pieces) >= 14 else 16
+    max_parts = min(EXACT_PART_CAP, 14)
     if engine is None:
         engine = NFPEngine(prob, angle_mode, max_parts=max_parts)
-    best: Dict[str, Any] = {"n": 0, "out": build_output(prob, [])}
+    best: Dict[str, Any] = {
+        "n": 0,
+        "out": build_output(prob, []),
+        "early_stopped": False,
+        "stop_reason": "timeout",
+        "sa_iters": 0,
+        "ioop_improved_n": 0,
+        "ioop_pitch_delta": 0.0,
+    }
     max_n = prob.max_n
     if max_n < 1:
+        best["early_stopped"] = True
+        best["stop_reason"] = "max_n"
         return best
 
     ks = [k for k in (1, 2, 3, 4) if k <= max_n and k * prob.n_pieces <= 140]
@@ -369,42 +386,45 @@ def run_block_tiling(
     best_block = None
     explore_deadline = min(deadline - 0.5, t0 + 0.45 * time_limit)
 
+    # Khám phá theo chiều rộng (ưu tiên thử mỗi k=1..4 ít nhất 1 lần trước khi thử thêm config phụ)
+    # để tránh k=3,4 bị cắt bởi explore_deadline trên ngân sách ngắn (20 s).
+    explore_tasks: List[Tuple[int, str, str]] = []
     for k in ks:
+        explore_tasks.append((k, "area_desc", "right"))
+    for k in ks:
+        explore_tasks.append((k, "area_desc", "left"))
+    for k in ks:
+        if k <= 2:
+            explore_tasks.append((k, "max_dim_desc", "right"))
+            explore_tasks.append((k, "set_grouped", "right"))
+
+    for k, om, sm in explore_tasks:
         if time.time() > explore_deadline and best_block is not None:
             break
-        configs = [
-            ("area_desc", "right"),
-            ("area_desc", "left"),
-            ("max_dim_desc", "right"),
-            ("set_grouped", "right"),
-        ]
-        if k > 2:
-            configs = configs[:2]
-        for om, sm in configs:
-            if time.time() > explore_deadline and best_block is not None:
-                break
-            items, sids = make_order(prob, k, om, rng)
-            res = engine.pack_items(items, score_mode=sm, deadline=deadline)
-            if res is None:
-                continue
-            recs = engine.to_records(res, sids)
-            recs = compact_layout(prob, recs, passes=2, deadline=deadline)
-            if time.time() < explore_deadline:
-                recs = ioop_refine(prob, recs, deadline=min(explore_deadline, time.time() + 2.5), max_pieces=14, rounds=1)
-                recs = local_angle_refine(prob, recs, deadline=explore_deadline)
-            tinfo = compute_interlock_tiling(prob, k, recs)
-            if tinfo["n"] > 0:
-                _emit_if_valid(prob, tinfo["tiled_recs"], best, on_improve, compact_passes=0, deadline=deadline)
-                if best["n"] >= max_n:
-                    return best
-                cand = (tinfo["n"], -tinfo["pitch"], k, items, sids, sm, None, tinfo)
-                if best_block is None or (cand[0], cand[1]) > (best_block[0], best_block[1]):
-                    best_block = cand
+        items, sids = make_order(prob, k, om, rng)
+        res = engine.pack_items(items, score_mode=sm, deadline=deadline)
+        if res is None:
+            continue
+        recs = engine.to_records(res, sids)
+        recs = compact_layout(prob, recs, passes=2, deadline=deadline)
+        if time.time() < explore_deadline:
+            recs = local_angle_refine(prob, recs, deadline=explore_deadline)
+        tinfo = compute_interlock_tiling(prob, k, recs)
+        if tinfo["n"] > 0:
+            _emit_if_valid(prob, tinfo["tiled_recs"], best, on_improve, compact_passes=0, deadline=deadline)
+            if best["n"] >= max_n:
+                best["early_stopped"] = True
+                best["stop_reason"] = "max_n"
+                return best
+            cand = (tinfo["n"], -tinfo["pitch"], k, items, sids, sm, None, tinfo)
+            if best_block is None or (cand[0], cand[1]) > (best_block[0], best_block[1]):
+                best_block = cand
 
     if best_block is None:
         return best
 
-    sa_deadline = min(deadline - 0.5, t0 + 0.78 * time_limit)
+    # Giai đoạn SA tối ưu bước ghép (pitch) của khối tốt nhất — có Early Stopping thực tế
+    sa_deadline = min(deadline - 0.8, t0 + 0.80 * time_limit)
     cur_n_t, cur_neg_p, k, cur_items, cur_sids, cur_sm, cur_ov, cur_tinfo = best_block
     cur_pitch = -cur_neg_p
     cur_ov = dict(cur_ov) if cur_ov else {}
@@ -414,16 +434,45 @@ def run_block_tiling(
     T0, T1 = avg_pitch, max(0.5, 0.05 * avg_pitch)
     sa_start = time.time()
     sa_span = max(0.5, sa_deadline - sa_start)
-    stall, stall_cap = 0, 220          # Early stopping: số vòng SA liên tiếp không cải thiện
-    min_sa_time = 0.12 * time_limit
+
+    # Ngưỡng K vòng SA liên tiếp không cải thiện tùy độ phức tạp bài toán (25–40 vòng)
+    if prob.n_pieces <= 18:
+        k_stall_cap = 40
+    elif prob.n_pieces <= 28:
+        k_stall_cap = 32
+    else:
+        k_stall_cap = 25
+
+    stall = 0
+    sa_iters = 0
+    iter_times: List[float] = []
 
     while time.time() < sa_deadline and best["n"] < max_n:
-        if stall >= stall_cap and time.time() - sa_start > min_sa_time:
-            # n+1 cần co pitch > 9% là gần như bất khả thi => dừng sớm; còn không thì kiên nhẫn gấp 3
-            if best_tinfo.get("shrink_needed", 1.0) > 0.09 or stall >= 3 * stall_cap:
+        if shared_best_n is not None and shared_best_n.value >= max_n:
+            best["early_stopped"] = True
+            best["stop_reason"] = "shared_max_n"
+            break
+
+        # Kiểm tra ngân sách thông minh: thời gian còn lại < 1.2 * thời gian TB 1 lượt pack
+        if iter_times:
+            recent = iter_times[-10:]
+            avg_t = sum(recent) / len(recent)
+            if (sa_deadline - time.time()) < 1.2 * avg_t:
+                best["early_stopped"] = True
+                best["stop_reason"] = "budget_1.2x"
                 break
+
+        # Kiểm tra hội tụ SA (Early Stopping sau K vòng không cải thiện pitch/n)
+        eff_cap = int(1.35 * k_stall_cap) if best_tinfo.get("shrink_needed", 1.0) <= 0.025 else k_stall_cap
+        if stall >= eff_cap:
+            best["early_stopped"] = True
+            best["stop_reason"] = f"stall_{stall}"
+            break
+
+        t_iter = time.time()
+        sa_iters += 1
         stall += 1
-        frac = min(1.0, (time.time() - sa_start) / sa_span)
+        frac = min(1.0, (t_iter - sa_start) / sa_span)
         T = T0 * (T1 / T0) ** frac
         items2 = list(cur_items)
         sids2 = list(cur_sids)
@@ -453,42 +502,58 @@ def run_block_tiling(
 
         res = engine.pack_items(items2, score_mode=sm2, angle_overrides=ov2 or None, deadline=sa_deadline)
         if res is None:
+            iter_times.append(time.time() - t_iter)
             continue
         recs = engine.to_records(res, sids2)
         recs = compact_layout(prob, recs, passes=1, deadline=sa_deadline)
         tinfo = compute_interlock_tiling(prob, k, recs)
+        iter_times.append(time.time() - t_iter)
         if tinfo["n"] <= 0:
             continue
         if tinfo["n"] > best["n"]:
             stall = 0
             recs_ref = local_angle_refine(prob, recs, deadline=sa_deadline)
             tinfo_ref = compute_interlock_tiling(prob, k, recs_ref)
-            if tinfo_ref["n"] >= tinfo["n"]:
+            if (tinfo_ref["n"], -tinfo_ref["pitch"]) >= (tinfo["n"], -tinfo["pitch"]):
                 tinfo = tinfo_ref
             _emit_if_valid(prob, tinfo["tiled_recs"], best, on_improve, compact_passes=0, deadline=deadline)
             if best["n"] >= max_n:
+                best["early_stopped"] = True
+                best["stop_reason"] = "max_n"
+                best["sa_iters"] = sa_iters
                 return best
 
         new_pitch = tinfo["pitch"]
-        if (tinfo["n"], -new_pitch) > (best_tinfo["n"], -best_tinfo["pitch"]):
+        improved_best = (
+            tinfo["n"] > best_tinfo["n"]
+            or (tinfo["n"] == best_tinfo["n"] and new_pitch < best_tinfo["pitch"] - 1e-3)
+        )
+        if improved_best:
             best_tinfo = tinfo
             stall = 0
-            # IOOP chỉ cho ứng viên tốt nhất hiện tại (tốn kém) rồi dựng lại tiling
-            if time.time() < sa_deadline - 1.0:
-                recs_io = ioop_refine(prob, recs, deadline=min(sa_deadline, time.time() + 2.0), max_pieces=10, rounds=1)
-                t_io = compute_interlock_tiling(prob, k, recs_io)
-                if (t_io["n"], -t_io["pitch"]) > (tinfo["n"], -tinfo["pitch"]):
-                    best_tinfo = tinfo = t_io
-                    new_pitch = tinfo["pitch"]
-                    recs = recs_io
-                    if tinfo["n"] > best["n"]:
-                        _emit_if_valid(prob, tinfo["tiled_recs"], best, on_improve, compact_passes=0, deadline=deadline)
-                        if best["n"] >= max_n:
-                            return best
         if new_pitch <= cur_pitch or rng.random() < math.exp((cur_pitch - new_pitch) / max(1e-6, T)):
             cur_items, cur_sids, cur_ov, cur_sm, cur_pitch = items2, sids2, ov2, sm2, new_pitch
 
-    if best["n"] < max_n and time.time() < deadline - 0.5:
+    best["sa_iters"] = sa_iters
+
+    # Hậu xử lý IOOP ĐÚNG 1 LẦN DUY NHẤT trên khối tốt nhất (chỉ chấp nhận nếu cải thiện thực sự pitch/n!)
+    if use_ioop and best["n"] < max_n and time.time() < deadline - 0.6:
+        b_recs = best_tinfo.get("block_recs")
+        if b_recs:
+            io_dl = min(deadline - 0.4, time.time() + 1.5)
+            recs_io = ioop_refine(prob, b_recs, deadline=io_dl, max_pieces=14, rounds=1)
+            recs_io = local_angle_refine(prob, recs_io, deadline=io_dl, max_pieces=6)
+            t_io = compute_interlock_tiling(prob, best_tinfo["k"], recs_io)
+            if (t_io["n"], -t_io["pitch"]) > (best_tinfo["n"], -best_tinfo["pitch"]):
+                best["ioop_pitch_delta"] = best_tinfo["pitch"] - t_io["pitch"]
+                old_n = best["n"]
+                best_tinfo = t_io
+                if t_io["n"] > old_n:
+                    _emit_if_valid(prob, t_io["tiled_recs"], best, on_improve, compact_passes=0, deadline=deadline)
+                    best["ioop_improved_n"] = max(0, best["n"] - old_n)
+
+    # Residual packing vào phần vải trống cuối tấm
+    if best["n"] < max_n and time.time() < deadline - 0.45:
         _residual_pack(prob, engine, best_tinfo["tiled_recs"], best_tinfo["n"], best, on_improve, deadline)
 
     return best
@@ -504,54 +569,104 @@ def run_global_direct(
     on_improve: Optional[Callable[[int, Dict[str, Any]], None]] = None,
     t_start: Optional[float] = None,
     engine: Optional[NFPEngine] = None,
+    shared_best_n: Optional[Any] = None,
 ) -> Dict[str, Any]:
     t0 = time.time() if t_start is None else t_start
     deadline = t0 + time_limit
     rng = random.Random(seed)
-    max_parts = 12 if len(prob.pieces) >= 14 else 16
+    max_parts = min(EXACT_PART_CAP, 14)
     if engine is None:
         engine = NFPEngine(prob, angle_mode, max_parts=max_parts)
-    best: Dict[str, Any] = {"n": 0, "out": build_output(prob, [])}
+    best: Dict[str, Any] = {
+        "n": 0,
+        "out": build_output(prob, []),
+        "early_stopped": False,
+        "stop_reason": "timeout",
+        "sa_iters": 0,
+        "ioop_improved_n": 0,
+        "ioop_pitch_delta": 0.0,
+    }
     max_n = prob.max_n
     if max_n < 1:
+        best["early_stopped"] = True
+        best["stop_reason"] = "max_n"
         return best
+
+    def cur_target_n() -> int:
+        bn = best["n"]
+        if shared_best_n is not None and shared_best_n.value > bn:
+            bn = shared_best_n.value
+        return bn
 
     sm0 = score_modes[0]
     step = 1
     hi_fail = max_n + 1
+    pack_times: List[float] = []
     while step <= max_n and time.time() < deadline - 0.4:
+        bn = cur_target_n()
+        if bn >= max_n:
+            best["early_stopped"] = True
+            best["stop_reason"] = "max_n"
+            return best
+        # Nếu worker khác (vd tiling) đã tìm ra n lớn hơn -> nhảy thẳng lên n+1, không phí công thử 1,2,4,8...
+        if bn >= step:
+            step = min(max_n, bn + 1)
+        if pack_times and (deadline - time.time()) < 1.2 * (sum(pack_times[-4:]) / len(pack_times[-4:])):
+            best["early_stopped"] = True
+            best["stop_reason"] = "budget_1.2x"
+            return best
         items, sids = make_order(prob, step, "area_desc")
+        tp = time.time()
         res = engine.pack_items(items, score_mode=sm0, deadline=deadline)
+        pack_times.append(time.time() - tp)
         if res is not None:
             recs = engine.to_records(res, sids)
             _emit_if_valid(prob, recs, best, on_improve, compact_passes=1, deadline=deadline)
-            if step == max_n or best["n"] >= max_n:
+            if step == max_n or cur_target_n() >= max_n:
+                best["early_stopped"] = True
+                best["stop_reason"] = "max_n"
                 return best
-            step = min(max_n, step * 2)
+            step = min(max_n, max(step * 2, cur_target_n() + 1))
         else:
             hi_fail = step
             break
 
-    lo, hi = best["n"] + 1, min(max_n, hi_fail - 1)
+    lo, hi = cur_target_n() + 1, min(max_n, hi_fail - 1)
     while lo <= hi and time.time() < deadline - 0.4:
+        if pack_times and (deadline - time.time()) < 1.2 * (sum(pack_times[-4:]) / len(pack_times[-4:])):
+            best["early_stopped"] = True
+            best["stop_reason"] = "budget_1.2x"
+            return best
         mid = (lo + hi) // 2
         items, sids = make_order(prob, mid, "area_desc")
+        tp = time.time()
         res = engine.pack_items(items, score_mode=sm0, deadline=deadline)
+        pack_times.append(time.time() - tp)
         if res is not None:
             recs = engine.to_records(res, sids)
             _emit_if_valid(prob, recs, best, on_improve, compact_passes=1, deadline=deadline)
-            lo = mid + 1
+            lo = max(mid + 1, cur_target_n() + 1)
         else:
             hi = mid - 1
 
+    # Thử nhanh các heuristic xếp hạng khác nhau cho N = cur_target_n() + 1 (tối đa 40% ngân sách để dành thời gian cho SA)
+    heur_deadline = min(deadline - 0.5, t0 + 0.45 * time_limit)
     for om in ("concavity_first", "max_dim_desc", "set_grouped", "area_desc"):
         for sm in score_modes:
-            if best["n"] >= max_n or time.time() > deadline - 0.5:
+            if om == "area_desc" and sm == sm0:
+                continue
+            if cur_target_n() >= max_n or time.time() > heur_deadline:
                 break
-            while best["n"] < max_n and time.time() < deadline - 0.5:
-                N = best["n"] + 1
+            while cur_target_n() < max_n and time.time() < heur_deadline:
+                if pack_times and (deadline - time.time()) < 1.2 * (sum(pack_times[-6:]) / len(pack_times[-6:])):
+                    best["early_stopped"] = True
+                    best["stop_reason"] = "budget_1.2x"
+                    return best
+                N = cur_target_n() + 1
                 items, sids = make_order(prob, N, om)
+                tp = time.time()
                 res = engine.pack_items(items, score_mode=sm, deadline=deadline)
+                pack_times.append(time.time() - tp)
                 if res is not None:
                     recs = engine.to_records(res, sids)
                     old_n = best["n"]
@@ -561,24 +676,69 @@ def run_global_direct(
                 else:
                     break
 
-    if best["n"] < max_n and time.time() < deadline - 0.5:
-        N = best["n"] + 1
+    if cur_target_n() < max_n and time.time() < deadline - 0.5:
+        N = cur_target_n() + 1
         cur_items, cur_sids = make_order(prob, N, "area_desc")
         cur_ov: Dict[int, List[float]] = {}
         cur_sm = sm0
+        tp = time.time()
         _, cur_done = engine.pack_items(cur_items, score_mode=cur_sm, deadline=deadline, return_partial=True)
+        pack_times.append(time.time() - tp)
+
         sa_start = time.time()
         sa_span = max(0.5, deadline - sa_start)
         T0, T1 = max(2.0, len(cur_items) * 0.05), 0.5
-        g_stall, g_cap, g_best_done = 0, 450, cur_done
-        g_min_time = 0.15 * time_limit
 
-        while time.time() < deadline - 0.4 and best["n"] < max_n:
-            if g_stall >= g_cap and time.time() - sa_start > g_min_time:
-                # n+1 xếp được < 85% số mảnh dù tìm lâu => xác suất đạt n+1 rất thấp => dừng sớm
-                if g_best_done < 0.85 * len(cur_items) or g_stall >= 3 * g_cap:
+        # Ngưỡng Early Stopping thực tế cho Global Direct SA (K = 22–35 tùy số mảnh/bộ)
+        if prob.n_pieces <= 18:
+            k_cap = 35
+        elif prob.n_pieces <= 28:
+            k_cap = 28
+        else:
+            k_cap = 22
+
+        g_stall_done = 0
+        g_stall_n = 0
+        g_best_done = cur_done
+        sa_iters = 0
+
+        while time.time() < deadline - 0.4 and cur_target_n() < max_n:
+            # Nếu worker khác vừa nâng shared_best_n -> nhảy ngay lên mục tiêu N = shared_best_n + 1
+            if cur_target_n() + 1 > N:
+                N = cur_target_n() + 1
+                if N > max_n:
+                    best["early_stopped"] = True
+                    best["stop_reason"] = "shared_max_n"
                     break
-            g_stall += 1
+                cur_items, cur_sids = make_order(prob, N, "area_desc")
+                g_stall_done = 0
+                g_stall_n = 0
+                g_best_done = 0
+                tp = time.time()
+                _, cur_done = engine.pack_items(
+                    cur_items, score_mode=cur_sm, angle_overrides=cur_ov or None, deadline=deadline, return_partial=True
+                )
+                pack_times.append(time.time() - tp)
+                g_best_done = cur_done
+
+            # Điều kiện 1: Kiểm tra ngân sách thông minh (< 1.2 * thời gian TB 1 lượt pack(n_best + 1))
+            if pack_times:
+                recent = pack_times[-8:]
+                avg_pack_t = sum(recent) / len(recent)
+                if (deadline - time.time()) < 1.2 * avg_pack_t:
+                    best["early_stopped"] = True
+                    best["stop_reason"] = "budget_1.2x"
+                    break
+
+            # Điều kiện 2: Dừng sớm nếu không cải thiện sau K vòng liên tiếp
+            if g_stall_done >= k_cap or g_stall_n >= int(1.5 * k_cap):
+                best["early_stopped"] = True
+                best["stop_reason"] = f"stall_d{g_stall_done}_n{g_stall_n}"
+                break
+
+            sa_iters += 1
+            g_stall_done += 1
+            g_stall_n += 1
             frac = min(1.0, (time.time() - sa_start) / sa_span)
             T = T0 * (T1 / T0) ** frac
             items2 = list(cur_items)
@@ -608,55 +768,84 @@ def run_global_direct(
             else:
                 sm2 = rng.choice(list(score_modes))
 
+            tp = time.time()
             res, done_cnt = engine.pack_items(
                 items2, score_mode=sm2, angle_overrides=ov2 or None, deadline=deadline, return_partial=True
             )
+            pack_times.append(time.time() - tp)
+
             if done_cnt >= len(items2):
                 recs = engine.to_records(res, sids2)
                 old_n = best["n"]
                 _emit_if_valid(prob, recs, best, on_improve, compact_passes=2, deadline=deadline)
                 if best["n"] > old_n:
-                    g_stall = 0
-                if best["n"] > old_n and best["n"] < max_n:
-                    N = best["n"] + 1
+                    g_stall_done = 0
+                    g_stall_n = 0
+                if cur_target_n() < max_n and best["n"] > old_n:
+                    N = cur_target_n() + 1
                     g_best_done = 0
                     cur_items, cur_sids = make_order(prob, N, "area_desc")
                     cur_ov = ov2
+                    tp = time.time()
                     _, cur_done = engine.pack_items(
                         cur_items, score_mode=cur_sm, angle_overrides=cur_ov or None, deadline=deadline, return_partial=True
                     )
+                    pack_times.append(time.time() - tp)
+                    g_best_done = cur_done
                 continue
 
             if done_cnt > g_best_done:
                 g_best_done = done_cnt
-                g_stall = 0
+                g_stall_done = 0
             if done_cnt >= cur_done or rng.random() < math.exp((done_cnt - cur_done) / max(1e-6, T)):
                 cur_items, cur_sids, cur_ov, cur_sm, cur_done = items2, sids2, ov2, sm2, done_cnt
+
+        best["sa_iters"] = sa_iters
 
     return best
 
 
 # ------------------------------------------------------------------ Điều phối song song
-def _worker_entry(path: str, kind: str, kwargs: Dict[str, Any], time_limit: float, t_start: float, q: mp.Queue) -> None:
+def _worker_entry(
+    path: str,
+    kind: str,
+    kwargs: Dict[str, Any],
+    time_limit: float,
+    t_start: float,
+    q: mp.Queue,
+    shared_best_n: Any,
+) -> None:
+    meta: Dict[str, Any] = {
+        "kind": kind,
+        "early_stopped": False,
+        "stop_reason": "error",
+        "sa_iters": 0,
+        "ioop_improved_n": 0,
+        "ioop_pitch_delta": 0.0,
+    }
     try:
-        _set_exact_cap(time_limit)
         prob = load_problem(path)
         def cb(n: int, out: Dict[str, Any]):
-            q.put((n, out))
+            q.put(("SOL", n, out))
         if kind == "tiling":
-            run_block_tiling(prob, time_limit=time_limit, on_improve=cb, t_start=t_start, **kwargs)
+            res = run_block_tiling(
+                prob, time_limit=time_limit, on_improve=cb, t_start=t_start,
+                shared_best_n=shared_best_n, **kwargs
+            )
         else:
-            run_global_direct(prob, time_limit=time_limit, on_improve=cb, t_start=t_start, **kwargs)
+            res = run_global_direct(
+                prob, time_limit=time_limit, on_improve=cb, t_start=t_start,
+                shared_best_n=shared_best_n, **kwargs
+            )
+        meta["early_stopped"] = bool(res.get("early_stopped", False))
+        meta["stop_reason"] = str(res.get("stop_reason", ""))
+        meta["sa_iters"] = int(res.get("sa_iters", 0))
+        meta["ioop_improved_n"] = int(res.get("ioop_improved_n", 0))
+        meta["ioop_pitch_delta"] = float(res.get("ioop_pitch_delta", 0.0))
     except Exception:
         pass
     finally:
-        q.put(None)
-
-
-def _set_exact_cap(time_limit: float) -> None:
-    """Ngân sách ngắn -> ưu tiên tốc độ (ít mảnh lồi); ngân sách dài -> NFP chính xác hơn để lồng hõm."""
-    import nest_nfp
-    nest_nfp.EXACT_PART_CAP = 8 if time_limit >= 60.0 else 4
+        q.put(("DONE", meta))
 
 
 def solve_parallel(
@@ -667,24 +856,27 @@ def solve_parallel(
 ) -> Dict[str, Any]:
     """
     Chạy song song các chiến lược tiling & global direct, giữ lời giải hợp lệ tốt nhất (anytime).
-    Dừng sớm ngay khi đạt cận trên lý thuyết max_n.
+    Dừng sớm khi đạt max_n hoặc khi các worker SA đều hội tụ / kích hoạt Early Stopping.
     """
     prob = load_problem(path)
     t0 = time.time()
     t_hard = t0 + time_limit                          # hạn chót wall-clock tuyệt đối của toàn bộ lời giải
-    time_limit = max(1.0, time_limit - WORKER_MARGIN)  # worker tự dừng sớm hơn để còn nhặt kết quả cuối
+    worker_limit = max(1.0, time_limit - WORKER_MARGIN)
     best: Dict[str, Any] = {"n": 0, "out": build_output(prob, [])}
     max_n = prob.max_n
     if max_n < 1:
-        return {"n": 0, "out": best["out"], "time": time.time() - t0}
+        return {
+            "n": 0, "out": best["out"], "time": time.time() - t0,
+            "early_stops": 1, "stop_reasons": ["max_n"],
+            "ioop_improved_n": 0, "ioop_pitch_delta": 0.0,
+        }
 
     n_types = len(prob.pieces)
     rich_mode = "cardinal" if n_types >= 18 else ("rich16" if n_types <= 6 else "rich8")
     tile_rich = "cardinal" if n_types >= 18 else "rich8"
 
-    _set_exact_cap(time_limit)
     if workers <= 1:
-        eng = NFPEngine(prob, "cardinal", max_parts=12 if n_types >= 14 else 16)
+        eng = NFPEngine(prob, "cardinal", max_parts=min(EXACT_PART_CAP, 14))
         def cb(n: int, out: Dict[str, Any]):
             if n > best["n"]:
                 ok, _ = check_solution(prob, out)
@@ -692,11 +884,23 @@ def solve_parallel(
                     best.update(n=n, out=out)
                     if verbose:
                         print(f"  [{time.time() - t0:6.1f}s] n={n}/{max_n}", flush=True)
-        run_block_tiling(prob, "cardinal", time_limit * 0.55, seed=1, on_improve=cb, t_start=t0, engine=eng)
-        if best["n"] < max_n and time.time() < t0 + time_limit - 0.5:
-            rem = (t0 + time_limit) - time.time()
-            run_global_direct(prob, "cardinal", ("right", "hybrid", "left"), rem, seed=2, on_improve=cb, t_start=time.time(), engine=eng)
-        return {"n": best["n"], "out": best["out"], "time": time.time() - t0}
+        r1 = run_block_tiling(prob, "cardinal", worker_limit * 0.55, seed=1, on_improve=cb, t_start=t0, engine=eng)
+        early = int(r1.get("early_stopped", False))
+        reasons = [r1.get("stop_reason", "")]
+        if best["n"] < max_n and time.time() < t0 + worker_limit - 0.5:
+            rem = (t0 + worker_limit) - time.time()
+            r2 = run_global_direct(prob, "cardinal", ("right", "hybrid", "left"), rem, seed=2, on_improve=cb, t_start=time.time(), engine=eng)
+            early += int(r2.get("early_stopped", False))
+            reasons.append(r2.get("stop_reason", ""))
+        return {
+            "n": best["n"],
+            "out": best["out"],
+            "time": time.time() - t0,
+            "early_stops": early,
+            "stop_reasons": reasons,
+            "ioop_improved_n": int(r1.get("ioop_improved_n", 0)),
+            "ioop_pitch_delta": float(r1.get("ioop_pitch_delta", 0.0)),
+        }
 
     specs = [
         ("tiling", {"angle_mode": "cardinal", "seed": 1}),
@@ -706,33 +910,53 @@ def solve_parallel(
     ][:workers]
 
     q: mp.Queue = mp.Queue()
+    shared_best_n = mp.Value("i", 0)
     procs: List[mp.Process] = []
     for kind, kw in specs:
-        p = mp.Process(target=_worker_entry, args=(path, kind, kw, time_limit, t0, q), daemon=True)
+        p = mp.Process(
+            target=_worker_entry,
+            args=(path, kind, kw, worker_limit, t0, q, shared_best_n),
+            daemon=True,
+        )
         p.start()
         procs.append(p)
 
     done = 0
+    early_stops = 0
+    stop_reasons: List[str] = []
+    ioop_improved_n = 0
+    ioop_pitch_delta = 0.0
     hard_end = t_hard - 0.3
+
     while done < len(procs) and time.time() < hard_end:
-        rem = max(0.05, min(0.4, hard_end - time.time()))
+        rem = max(0.05, min(0.35, hard_end - time.time()))
         try:
             item = q.get(timeout=rem)
         except Exception:
             if not any(p.is_alive() for p in procs):
                 break
             continue
-        if item is None:
+        tag = item[0]
+        if tag == "DONE":
             done += 1
+            meta = item[1]
+            if meta.get("early_stopped"):
+                early_stops += 1
+            stop_reasons.append(f"{meta.get('kind', '?')}:{meta.get('stop_reason', '?')}")
+            ioop_improved_n = max(ioop_improved_n, int(meta.get("ioop_improved_n", 0)))
+            ioop_pitch_delta = max(ioop_pitch_delta, float(meta.get("ioop_pitch_delta", 0.0)))
             continue
-        n, out = item
+        _, n, out = item
         if n > best["n"]:
             ok, _ = check_solution(prob, out)
             if ok:
                 best.update(n=n, out=out)
+                shared_best_n.value = n
                 if verbose:
                     print(f"  [{time.time() - t0:6.1f}s] n={n}/{max_n}", flush=True)
                 if best["n"] >= max_n:
+                    early_stops += 1
+                    stop_reasons.append("coord:max_n")
                     break
 
     for p in procs:
@@ -740,7 +964,13 @@ def solve_parallel(
             p.terminate()
     for p in procs:
         p.join(timeout=0.3)
-    return {"n": best["n"], "out": best["out"], "time": time.time() - t0}
 
-
-
+    return {
+        "n": best["n"],
+        "out": best["out"],
+        "time": time.time() - t0,
+        "early_stops": early_stops,
+        "stop_reasons": stop_reasons,
+        "ioop_improved_n": ioop_improved_n,
+        "ioop_pitch_delta": ioop_pitch_delta,
+    }

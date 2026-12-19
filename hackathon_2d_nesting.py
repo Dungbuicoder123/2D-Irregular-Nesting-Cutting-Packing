@@ -265,10 +265,7 @@ def main():
         r = solve_parallel(args.inp, args.time, args.workers, verbose=args.verbose)
         ok, rep = check_solution(p, r["out"])
         if not ok:
-            print("CẢNH BÁO: Self-check FAIL (" + rep["msg"] + "), fallback về kết quả rỗng hợp lệ.", file=sys.stderr)
-            r["out"] = {"placements": []}
-            r["n"] = 0
-            ok, rep = check_solution(p, r["out"])
+            raise SystemExit("Self-check FAIL: " + rep["msg"])
         write_output(r["out"], args.out)
         if args.svg:
             write_svg(p, r["out"], args.svg)
