@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 nest_solver.py - Kiến trúc Kép Exact Vector NFP cho 2D Irregular Nesting:
   * Động cơ 1 (run_block_tiling): Ghép khối k=1..4 bộ + Tiling lồng nhau (tịnh tiến, so le dy, xoay 180 độ)
@@ -20,6 +20,7 @@ from shapely.geometry import Point, Polygon
 from nest_common import Problem, build_output, check_solution, load_problem, rotate_pts
 from nest_nfp import (
     COMPACT_GAP,
+    ioop_refine,
     SAFE_GAP,
     NFPEngine,
     compact_layout,
@@ -27,7 +28,8 @@ from nest_nfp import (
     safe_union_all,
 )
 
-TIME_LIMIT_DEFAULT = 105.0
+TIME_LIMIT_DEFAULT = 100.0    # tổng wall-clock mục tiêu <= 105 s (kể cả spawn + ghi file)
+WORKER_MARGIN = 1.5           # worker tự dừng sớm hơn hạn chót này; điều phối viên chờ tối đa time_limit + 0.8
 TILING_GAP = SAFE_GAP + 0.005
 
 
@@ -242,8 +244,11 @@ def compute_interlock_tiling(prob: Problem, k: int, recs: List[Dict[str, Any]]) 
                     "ty": float(r["ty"]),
                 })
 
+    avg_dx = best_pitch * k
+    shrink_needed = 1.0 - ((L - bw) / max(1, best_copies)) / avg_dx if avg_dx > 1e-6 else 1.0
     return {
         "copies": best_copies,
+        "shrink_needed": shrink_needed,
         "n": best_copies * k,
         "pitch": best_pitch,
         "mode": best_mode,
@@ -275,6 +280,24 @@ def _emit_if_valid(
     return best["n"]
 
 
+def _pocket_can_host(prob: Problem, recs: Sequence[Dict[str, Any]]) -> bool:
+    """
+    Lọc khe trống vô ích: diện tích vải còn trống (sau khi đệm g/2 quanh mọi mảnh) phải >= diện tích 1 bộ,
+    và phải tồn tại vùng trống liên thông >= diện tích mảnh nhỏ nhất. Nếu không, bỏ qua mọi lần gọi NFP/STRtree.
+    """
+    try:
+        geoms, _ = _recs_geoms_and_bounds(prob, recs)
+        occ = geoms.buffer(0.5 * COMPACT_GAP, join_style="mitre", mitre_limit=2.0)
+        free = shapely.difference(shapely.box(0.0, 0.0, prob.L, prob.W), occ)
+        if free.area < prob.set_area:
+            return False
+        comps = list(free.geoms) if hasattr(free, "geoms") else [free]
+        min_piece = min(p.area for p in prob.pieces)
+        return any(c.area >= min_piece for c in comps)
+    except Exception:
+        return True
+
+
 def _residual_pack(
     prob: Problem,
     engine: NFPEngine,
@@ -289,6 +312,8 @@ def _residual_pack(
     cur_n = base_n
     items_1, _ = make_order(prob, 1, "area_desc")
     while cur_n < prob.max_n and time.time() < deadline - 0.35:
+        if not _pocket_can_host(prob, cur_recs):
+            break
         cur_placed = engine.records_to_placed(cur_recs)
         res = None
         for sm in ("left", "right"):
@@ -365,6 +390,7 @@ def run_block_tiling(
             recs = engine.to_records(res, sids)
             recs = compact_layout(prob, recs, passes=2, deadline=deadline)
             if time.time() < explore_deadline:
+                recs = ioop_refine(prob, recs, deadline=min(explore_deadline, time.time() + 2.5), max_pieces=14, rounds=1)
                 recs = local_angle_refine(prob, recs, deadline=explore_deadline)
             tinfo = compute_interlock_tiling(prob, k, recs)
             if tinfo["n"] > 0:
@@ -388,8 +414,15 @@ def run_block_tiling(
     T0, T1 = avg_pitch, max(0.5, 0.05 * avg_pitch)
     sa_start = time.time()
     sa_span = max(0.5, sa_deadline - sa_start)
+    stall, stall_cap = 0, 220          # Early stopping: số vòng SA liên tiếp không cải thiện
+    min_sa_time = 0.12 * time_limit
 
     while time.time() < sa_deadline and best["n"] < max_n:
+        if stall >= stall_cap and time.time() - sa_start > min_sa_time:
+            # n+1 cần co pitch > 9% là gần như bất khả thi => dừng sớm; còn không thì kiên nhẫn gấp 3
+            if best_tinfo.get("shrink_needed", 1.0) > 0.09 or stall >= 3 * stall_cap:
+                break
+        stall += 1
         frac = min(1.0, (time.time() - sa_start) / sa_span)
         T = T0 * (T1 / T0) ** frac
         items2 = list(cur_items)
@@ -427,6 +460,7 @@ def run_block_tiling(
         if tinfo["n"] <= 0:
             continue
         if tinfo["n"] > best["n"]:
+            stall = 0
             recs_ref = local_angle_refine(prob, recs, deadline=sa_deadline)
             tinfo_ref = compute_interlock_tiling(prob, k, recs_ref)
             if tinfo_ref["n"] >= tinfo["n"]:
@@ -438,6 +472,19 @@ def run_block_tiling(
         new_pitch = tinfo["pitch"]
         if (tinfo["n"], -new_pitch) > (best_tinfo["n"], -best_tinfo["pitch"]):
             best_tinfo = tinfo
+            stall = 0
+            # IOOP chỉ cho ứng viên tốt nhất hiện tại (tốn kém) rồi dựng lại tiling
+            if time.time() < sa_deadline - 1.0:
+                recs_io = ioop_refine(prob, recs, deadline=min(sa_deadline, time.time() + 2.0), max_pieces=10, rounds=1)
+                t_io = compute_interlock_tiling(prob, k, recs_io)
+                if (t_io["n"], -t_io["pitch"]) > (tinfo["n"], -tinfo["pitch"]):
+                    best_tinfo = tinfo = t_io
+                    new_pitch = tinfo["pitch"]
+                    recs = recs_io
+                    if tinfo["n"] > best["n"]:
+                        _emit_if_valid(prob, tinfo["tiled_recs"], best, on_improve, compact_passes=0, deadline=deadline)
+                        if best["n"] >= max_n:
+                            return best
         if new_pitch <= cur_pitch or rng.random() < math.exp((cur_pitch - new_pitch) / max(1e-6, T)):
             cur_items, cur_sids, cur_ov, cur_sm, cur_pitch = items2, sids2, ov2, sm2, new_pitch
 
@@ -523,8 +570,15 @@ def run_global_direct(
         sa_start = time.time()
         sa_span = max(0.5, deadline - sa_start)
         T0, T1 = max(2.0, len(cur_items) * 0.05), 0.5
+        g_stall, g_cap, g_best_done = 0, 450, cur_done
+        g_min_time = 0.15 * time_limit
 
         while time.time() < deadline - 0.4 and best["n"] < max_n:
+            if g_stall >= g_cap and time.time() - sa_start > g_min_time:
+                # n+1 xếp được < 85% số mảnh dù tìm lâu => xác suất đạt n+1 rất thấp => dừng sớm
+                if g_best_done < 0.85 * len(cur_items) or g_stall >= 3 * g_cap:
+                    break
+            g_stall += 1
             frac = min(1.0, (time.time() - sa_start) / sa_span)
             T = T0 * (T1 / T0) ** frac
             items2 = list(cur_items)
@@ -561,8 +615,11 @@ def run_global_direct(
                 recs = engine.to_records(res, sids2)
                 old_n = best["n"]
                 _emit_if_valid(prob, recs, best, on_improve, compact_passes=2, deadline=deadline)
+                if best["n"] > old_n:
+                    g_stall = 0
                 if best["n"] > old_n and best["n"] < max_n:
                     N = best["n"] + 1
+                    g_best_done = 0
                     cur_items, cur_sids = make_order(prob, N, "area_desc")
                     cur_ov = ov2
                     _, cur_done = engine.pack_items(
@@ -570,6 +627,9 @@ def run_global_direct(
                     )
                 continue
 
+            if done_cnt > g_best_done:
+                g_best_done = done_cnt
+                g_stall = 0
             if done_cnt >= cur_done or rng.random() < math.exp((done_cnt - cur_done) / max(1e-6, T)):
                 cur_items, cur_sids, cur_ov, cur_sm, cur_done = items2, sids2, ov2, sm2, done_cnt
 
@@ -579,6 +639,7 @@ def run_global_direct(
 # ------------------------------------------------------------------ Điều phối song song
 def _worker_entry(path: str, kind: str, kwargs: Dict[str, Any], time_limit: float, t_start: float, q: mp.Queue) -> None:
     try:
+        _set_exact_cap(time_limit)
         prob = load_problem(path)
         def cb(n: int, out: Dict[str, Any]):
             q.put((n, out))
@@ -590,6 +651,12 @@ def _worker_entry(path: str, kind: str, kwargs: Dict[str, Any], time_limit: floa
         pass
     finally:
         q.put(None)
+
+
+def _set_exact_cap(time_limit: float) -> None:
+    """Ngân sách ngắn -> ưu tiên tốc độ (ít mảnh lồi); ngân sách dài -> NFP chính xác hơn để lồng hõm."""
+    import nest_nfp
+    nest_nfp.EXACT_PART_CAP = 8 if time_limit >= 60.0 else 4
 
 
 def solve_parallel(
@@ -604,6 +671,8 @@ def solve_parallel(
     """
     prob = load_problem(path)
     t0 = time.time()
+    t_hard = t0 + time_limit                          # hạn chót wall-clock tuyệt đối của toàn bộ lời giải
+    time_limit = max(1.0, time_limit - WORKER_MARGIN)  # worker tự dừng sớm hơn để còn nhặt kết quả cuối
     best: Dict[str, Any] = {"n": 0, "out": build_output(prob, [])}
     max_n = prob.max_n
     if max_n < 1:
@@ -613,6 +682,7 @@ def solve_parallel(
     rich_mode = "cardinal" if n_types >= 18 else ("rich16" if n_types <= 6 else "rich8")
     tile_rich = "cardinal" if n_types >= 18 else "rich8"
 
+    _set_exact_cap(time_limit)
     if workers <= 1:
         eng = NFPEngine(prob, "cardinal", max_parts=12 if n_types >= 14 else 16)
         def cb(n: int, out: Dict[str, Any]):
@@ -643,7 +713,7 @@ def solve_parallel(
         procs.append(p)
 
     done = 0
-    hard_end = t0 + time_limit + 2.5
+    hard_end = t_hard - 0.3
     while done < len(procs) and time.time() < hard_end:
         rem = max(0.05, min(0.4, hard_end - time.time()))
         try:
@@ -669,5 +739,8 @@ def solve_parallel(
         if p.is_alive():
             p.terminate()
     for p in procs:
-        p.join(timeout=0.5)
+        p.join(timeout=0.3)
     return {"n": best["n"], "out": best["out"], "time": time.time() - t0}
+
+
+

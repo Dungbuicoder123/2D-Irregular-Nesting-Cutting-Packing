@@ -192,36 +192,27 @@ def build_output(prob: Problem, placements: List[Dict[str, Any]]) -> Dict[str, A
             rec["center"] = [rcx, rcy]
         else:
             w = rotate_pts(pt.verts, pl["angle"]) + np.array([pl["tx"], pl["ty"]])
-            minx, miny = float(w[:, 0].min()), float(w[:, 1].min())
-            maxx, maxy = float(w[:, 0].max()), float(w[:, 1].max())
-            dx = 0.0
-            dy = 0.0
-            if minx < 0.0:
-                dx = -minx
-            elif maxx > L:
-                dx = L - maxx
-            if miny < 0.0:
-                dy = -miny
-            elif maxy > W:
-                dy = W - maxy
-            if dx != 0.0 or dy != 0.0:
-                w = w + np.array([dx, dy])
-            rw = [[round(float(x), DECIMALS), round(float(y), DECIMALS)] for x, y in w]
-            # Kẹp lại sau làm tròn nếu vừa chạm biên [0, L] x [0, W] bị nhảy 1e-10 ra ngoài
-            xs = [pt_xy[0] for pt_xy in rw]
-            ys = [pt_xy[1] for pt_xy in rw]
-            sx = 0.0
-            sy = 0.0
-            if min(xs) < 0.0:
-                sx = -min(xs)
-            elif max(xs) > L:
-                sx = L - max(xs)
-            if min(ys) < 0.0:
-                sy = -min(ys)
-            elif max(ys) > W:
-                sy = W - max(ys)
-            if sx != 0.0 or sy != 0.0:
-                rw = [[round(x + sx, DECIMALS), round(y + sy, DECIMALS)] for x, y in rw]
+            # Phép biến đổi cứng: chỉ xoay theta + tịnh tiến NGUYÊN CẢ MẢNH. Không bao giờ sửa từng đỉnh.
+            # Nếu sau làm tròn 10 chữ số vẫn tràn nhẹ khỏi [0, L] x [0, W], tính (dx, dy) rồi dịch cả mảnh.
+            shift = np.zeros(2)
+            rw: List[List[float]] = []
+            for _ in range(4):
+                ww = w + shift
+                rw = [[round(float(x), DECIMALS), round(float(y), DECIMALS)] for x, y in ww]
+                xs = [q[0] for q in rw]
+                ys = [q[1] for q in rw]
+                dx = dy = 0.0
+                if min(xs) < 0.0:
+                    dx = -min(xs) + eps_round
+                elif max(xs) > L:
+                    dx = L - max(xs) - eps_round
+                if min(ys) < 0.0:
+                    dy = -min(ys) + eps_round
+                elif max(ys) > W:
+                    dy = W - max(ys) - eps_round
+                if dx == 0.0 and dy == 0.0:
+                    break
+                shift = shift + np.array([dx, dy])
             rec["vertices"] = rw
         out.append(rec)
     return {"placements": out}

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 nest_nfp.py - Lõi Hình học Vector Chính xác & No-Fit Polygon (NFP) cho 2D Irregular Nesting.
 
@@ -21,6 +21,10 @@ from shapely.geometry import Point, Polygon, box
 from nest_common import PieceType, Problem, rotate_pts
 
 SAFE_GAP = 1.00010       # khe cắt khi tạo NFP (lớn hơn 1.0 + 1e-6 gấp 100x)
+EXACT_VERT_LIMIT = 150   # đa giác <= ngưỡng này dùng phân rã lồi CHÍNH XÁC (không bao ngoài bảo thủ)
+EXACT_PART_CAP = 4       # số mảnh lồi tối đa mỗi mẫu (A hoặc B) để số cặp Minkowski <= ~800
+CIRCLE_SEG_SMALL = 48    # số cạnh ngoại tiếp hình tròn r <= 80 (sai số bán kính 0.2%)
+CIRCLE_SEG_LARGE = 96
 COMPACT_GAP = 1.00005    # khe cắt khi trượt ép sát chính xác (lớn hơn SELF_GAP = 1.00001)
 ROUND_COS8 = math.cos(math.pi / 8.0)   # quad_segs=2 -> 8 cạnh/góc tròn
 
@@ -222,6 +226,36 @@ def conservative_outer_parts(exact_poly: Polygon, pad: float, max_parts: int = 1
     return [ensure_ccw(np.array(ch.exterior.coords[:-1], dtype=float))]
 
 
+def convex_parts_padded(parts: Sequence[np.ndarray], pad: float) -> List[np.ndarray]:
+    """
+    Đệm từng mảnh lồi CHÍNH XÁC của đa giác bằng bát giác ngoại tiếp bán kính `pad`
+    (mỗi mảnh vẫn lồi). Hợp các mảnh này luôn phủ kín exact_poly.buffer(pad) nhưng KHÔNG
+    lấp hõm lõm như bao ngoài bảo thủ => NFP giữ nguyên các lỗ/hốc lồng nhau (interlocking).
+    """
+    pad_adj = pad / ROUND_COS8 + 1e-6
+    res: List[np.ndarray] = []
+    for c in parts:
+        b = Polygon(c).buffer(pad_adj, join_style="round", quad_segs=2)
+        res.append(ensure_ccw(np.array(b.exterior.coords[:-1], dtype=float)))
+    return res
+
+
+def build_template_parts(ep: Polygon, max_parts: int) -> Tuple[List[np.ndarray], List[np.ndarray], bool]:
+    """
+    Trả về (ca, cb_pos, exact). Ưu tiên phân rã lồi chính xác cho đa giác <= EXACT_VERT_LIMIT đỉnh;
+    chỉ khi quá phức tạp mới rơi về bao ngoài bảo thủ.
+    """
+    nv = len(ep.exterior.coords) - 1
+    if nv <= EXACT_VERT_LIMIT:
+        try:
+            cb_pos = hertel_mehlhorn(ep)
+        except Exception:
+            cb_pos = []
+        if 1 <= len(cb_pos) <= EXACT_PART_CAP:
+            return convex_parts_padded(cb_pos, SAFE_GAP), cb_pos, True
+    return conservative_outer_parts(ep, SAFE_GAP, max_parts), conservative_outer_parts(ep, 0.0, max_parts), False
+
+
 def _extract_pts(geom: Any) -> Optional[np.ndarray]:
     coords: List[np.ndarray] = []
     stack = [geom]
@@ -315,7 +349,7 @@ class NFPEngine:
                 if 2.0 * r > min_dim + 1e-9:
                     self.pools.append([])
                     continue
-                m = 24 if r <= 80.0 else 64
+                m = CIRCLE_SEG_SMALL if r <= 80.0 else CIRCLE_SEG_LARGE
                 r_out = r / math.cos(math.pi / m)
                 th = np.linspace(0.0, 2.0 * math.pi, m, endpoint=False)
                 loc = np.stack([r + r * np.cos(th), r + r * np.sin(th)], axis=1)
@@ -354,8 +388,7 @@ class NFPEngine:
                 if dup:
                     continue
                 seen_polys.append((bw, bh, ep))
-                ca = conservative_outer_parts(ep, SAFE_GAP, self.max_parts)
-                cb_pos = conservative_outer_parts(ep, 0.0, self.max_parts)
+                ca, cb_pos, _ = build_template_parts(ep, self.max_parts)
                 cb = [ensure_ccw(-c) for c in cb_pos]
                 tm = Tmpl(pt.idx, ang, False, 0.0, loc, -mn, ep, ca, cb)
                 self.tmpls[(pt.idx, ang)] = tm
@@ -530,8 +563,7 @@ class NFPEngine:
         ep = Polygon(loc)
         if not ep.is_valid:
             ep = ep.buffer(0)
-        ca = conservative_outer_parts(ep, SAFE_GAP, self.max_parts)
-        cb_pos = conservative_outer_parts(ep, 0.0, self.max_parts)
+        ca, cb_pos, _ = build_template_parts(ep, self.max_parts)
         cb = [ensure_ccw(-c) for c in cb_pos]
         tm = Tmpl(t, ang, False, 0.0, loc, -mn, ep, ca, cb)
         self.tmpls[(t, ang)] = tm
@@ -850,3 +882,140 @@ def local_angle_refine(
             if new_L < cur_L:
                 cur_L = new_L
     return work
+
+
+# ------------------------------------------------------------------ IOOP: áp sát biên vùng đệm (contact-maximising local search)
+def ioop_refine(
+    prob: Problem,
+    recs: List[Dict[str, Any]],
+    gap: float = COMPACT_GAP,
+    deadline: float = 1e18,
+    max_pieces: Optional[int] = None,
+    rounds: int = 2,
+    steps: Sequence[float] = (12.0, 4.0, 1.2, 0.35),
+    dthetas: Sequence[float] = (-2.0, -0.7, 0.7, 2.0),
+    mu: float = 3.0,
+    zone: float = 6.0,
+) -> List[Dict[str, Any]]:
+    """
+    Tinh chỉnh cục bộ trong không gian vector (hình học gốc, khe >= gap kiểm tra bằng GEOS distance):
+      E(i) = x_phải(i) + 0.25*y_dưới(i) - mu * Contact(i)
+      Contact(i) = tổng_j max(0, 1 - (d_ij - gap)/zone) + tiếp xúc 4 mép vải  (độ áp sát vùng đệm g/2 + zone)
+    Thử 8 hướng tịnh tiến (đa bước) + xoay nhỏ quanh trọng tâm; nhận nước đi nếu khả thi, giảm E và
+    không làm dài thêm phạm vi x của toàn bố cục. Cho phép mảnh chui sâu vào hõm quay ngược hướng
+    (các hướng +y, +x ngắn), điều mà trượt thuần -x/-y không làm được.
+    """
+    n = len(recs)
+    if n == 0:
+        return recs
+    L, W = prob.L, prob.W
+    ts = [int(r["t"]) for r in recs]
+    is_c = [prob.pieces[t].is_circle for t in ts]
+    rad = [prob.pieces[t].radius if is_c[i] else 0.0 for i, t in enumerate(ts)]
+    tx = [float(r["tx"]) for r in recs]
+    ty = [float(r["ty"]) for r in recs]
+    ang = [float(r["angle"]) for r in recs]
+    rv: List[Optional[np.ndarray]] = [None] * n
+    geoms: List[Any] = [None] * n
+    bb = np.zeros((n, 4))
+
+    def make(i: int, x: float, y: float, a: float):
+        if is_c[i]:
+            r = rad[i]
+            return Point(x, y), None, (x - r, y - r, x + r, y + r)
+        v = rotate_pts(prob.pieces[ts[i]].verts, a)
+        w = v + np.array([x, y])
+        return Polygon(w), v, (float(w[:, 0].min()), float(w[:, 1].min()), float(w[:, 0].max()), float(w[:, 1].max()))
+
+    for i in range(n):
+        g, v, b = make(i, tx[i], ty[i], ang[i])
+        geoms[i], rv[i], bb[i] = g, v, b
+
+    def neigh(b, i, m):
+        x0, y0, x1, y1 = b
+        c = np.flatnonzero((bb[:, 2] >= x0 - m) & (bb[:, 0] <= x1 + m) & (bb[:, 3] >= y0 - m) & (bb[:, 1] <= y1 + m))
+        return [j for j in c if j != i]
+
+    def dist(i, g, x, y, j):
+        if is_c[i] and is_c[j]:
+            return math.hypot(x - tx[j], y - ty[j]) - rad[i] - rad[j]
+        if is_c[i]:
+            return geoms[j].distance(g) - rad[i]
+        if is_c[j]:
+            return g.distance(geoms[j]) - rad[j]
+        return g.distance(geoms[j])
+
+    def evaluate(i, g, b, x, y):
+        """None nếu vi phạm; ngược lại (contact, ds)."""
+        if b[0] < 0.0 or b[1] < 0.0 or b[2] > L or b[3] > W:
+            return None
+        con = 0.0
+        for j in neigh(b, i, gap + zone):
+            d = dist(i, g, x, y, j)
+            if d < gap:
+                return None
+            con += max(0.0, 1.0 - (d - gap) / zone)
+        for e in (b[0], b[1], L - b[2], W - b[3]):
+            con += max(0.0, 1.0 - e / zone) if e < zone else 0.0
+        return con
+
+    def energy(b, con):
+        return b[2] + 0.25 * b[1] - mu * con
+
+    order = sorted(range(n), key=lambda i: -bb[i, 2])
+    if max_pieces:
+        order = order[:max_pieces]
+    dirs = [(-1, 0), (0, -1), (-1, -1), (-1, 1), (0, 1), (1, 0), (1, -1), (1, 1)]
+    for _ in range(rounds):
+        moved = False
+        for i in order:
+            if time.time() > deadline:
+                break
+            others_max = max([bb[j, 2] for j in range(n) if j != i] or [0.0])
+            con0 = evaluate(i, geoms[i], tuple(bb[i]), tx[i], ty[i])
+            if con0 is None:
+                continue
+            e0 = energy(bb[i], con0)
+            improved = True
+            while improved and time.time() <= deadline:
+                improved = False
+                cands = []
+                for s in steps:
+                    for dxu, dyu in dirs:
+                        cands.append((tx[i] + dxu * s, ty[i] + dyu * s, ang[i]))
+                if not is_c[i]:
+                    for dt in dthetas:
+                        cands.append((tx[i], ty[i], ang[i] + dt))
+                best = None
+                for (cx_, cy_, ca_) in cands:
+                    if is_c[i]:
+                        g, v, b = make(i, cx_, cy_, ca_)
+                    else:
+                        if ca_ != ang[i]:
+                            # xoay quanh trọng tâm hiện tại
+                            cur = rotate_pts(prob.pieces[ts[i]].verts, ang[i]) + np.array([tx[i], ty[i]])
+                            ctr = cur.mean(axis=0)
+                            v2 = rotate_pts(prob.pieces[ts[i]].verts, ca_)
+                            cx_, cy_ = float(ctr[0] - v2[:, 0].mean()), float(ctr[1] - v2[:, 1].mean())
+                        g, v, b = make(i, cx_, cy_, ca_)
+                    if b[2] > max(bb[i, 2] + 1e-9, others_max) + 1e-9:
+                        continue
+                    con = evaluate(i, g, b, cx_, cy_)
+                    if con is None:
+                        continue
+                    e = energy(b, con)
+                    if e < e0 - 1e-4 and (best is None or e < best[0]):
+                        best = (e, cx_, cy_, ca_, g, v, b)
+                if best is not None:
+                    e0, tx[i], ty[i], ang[i], geoms[i], rv[i], bb_i = best
+                    bb[i] = bb_i
+                    improved = True
+                    moved = True
+        if not moved:
+            break
+    return [
+        {"set_id": recs[i]["set_id"], "t": ts[i], "angle": (ang[i] % 360.0) if not is_c[i] else 0.0, "tx": tx[i], "ty": ty[i]}
+        for i in range(n)
+    ]
+
+
